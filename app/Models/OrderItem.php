@@ -96,6 +96,9 @@ class OrderItem extends Model
         $this->loadMissing('diamondPack');
 
         if ($this->diamondPack?->usesVipReseller()) {
+            $this->loadMissing('order.orderItems.diamondPack');
+            $vipCode = trim((string) ($this->diamondPack->vip_reseller_code ?? ''));
+
             $byItem = $this->digiflazzStatuses()
                 ->where(function ($q) {
                     $q->whereRaw("LOWER(status) IN ('success', 'sukses')")
@@ -103,22 +106,44 @@ class OrderItem extends Model
                 })
                 ->count();
 
-            if ($byItem > 0) {
-                return $byItem;
-            }
-
-            // Fallback when VIP rows were saved without order_item_id.
-            return DigiflazzStatus::query()
+            // Orphan VIP successes (success + trxid, no order_item_id) from racey place/webhook.
+            $orphanQuery = DigiflazzStatus::query()
                 ->where('order_id', $this->order_id)
-                ->where(function ($q) {
-                    $q->where('diamond_pack_id', $this->diamond_pack_id)
-                        ->orWhere('buyer_sku_code', trim((string) ($this->diamondPack->vip_reseller_code ?? '')));
-                })
+                ->whereNull('order_item_id')
+                ->whereNotNull('trxid')
                 ->where(function ($q) {
                     $q->whereRaw("LOWER(status) IN ('success', 'sukses')")
                         ->orWhere('rc', '00');
                 })
-                ->count();
+                ->where(function ($q) use ($vipCode) {
+                    $q->where('diamond_pack_id', $this->diamond_pack_id);
+                    if ($vipCode !== '') {
+                        $q->orWhere('buyer_sku_code', $vipCode)
+                            ->orWhere('trxid', 'like', 'VP%');
+                    } else {
+                        $q->orWhere('trxid', 'like', 'VP%');
+                    }
+                    $q->orWhere('additional_data->provider', 'vipreseller');
+                });
+
+            // If this order has only one VIP line, all orphans belong to it.
+            $vipLines = $this->order
+                ? $this->order->orderItems->filter(fn ($row) => $row->diamondPack?->usesVipReseller())->count()
+                : 1;
+            if ($vipLines <= 1) {
+                $orphans = (clone $orphanQuery)->count();
+            } else {
+                $orphans = (clone $orphanQuery)
+                    ->where(function ($q) use ($vipCode) {
+                        $q->where('diamond_pack_id', $this->diamond_pack_id);
+                        if ($vipCode !== '') {
+                            $q->orWhere('buyer_sku_code', $vipCode);
+                        }
+                    })
+                    ->count();
+            }
+
+            return $byItem + $orphans;
         }
 
         if ($this->vipreseller_pack_id) {

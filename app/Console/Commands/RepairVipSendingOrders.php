@@ -46,6 +46,11 @@ class RepairVipSendingOrders extends Command
         $this->info('VIP sending candidates: '.$orders->count().($dryRun ? ' (dry-run)' : ''));
 
         foreach ($orders as $order) {
+            if (! $dryRun) {
+                $this->relinkOrphanVipSuccesses($order);
+                $order->load(['orderItems.diamondPack', 'diamondPack']);
+            }
+
             $ready = $fulfillment->allVipItemsDelivered($order)
                 || $order->allPackTopupsDelivered();
 
@@ -104,5 +109,74 @@ class RepairVipSendingOrders extends Command
         $this->info("Done. completed={$completed} spins_credited={$spins} skipped={$skipped}");
 
         return self::SUCCESS;
+    }
+
+    /**
+     * Attach orphan VIP success rows (null order_item_id) to the matching VIP line item.
+     */
+    private function relinkOrphanVipSuccesses(Order $order): void
+    {
+        $vipItems = $order->orderItems->filter(fn ($item) => $item->diamondPack?->usesVipReseller())->values();
+        if ($vipItems->isEmpty() && $order->diamondPack?->usesVipReseller()) {
+            // Legacy single-pack: only stamp diamond_pack_id / leave item null.
+            DigiflazzStatus::query()
+                ->where('order_id', $order->id)
+                ->whereNull('order_item_id')
+                ->whereNotNull('trxid')
+                ->where(function ($q) {
+                    $q->whereRaw("LOWER(status) IN ('success', 'sukses')")
+                        ->orWhere('rc', '00');
+                })
+                ->update([
+                    'diamond_pack_id' => $order->diamond_pack_id,
+                    'buyer_sku_code' => $order->diamondPack->vip_reseller_code,
+                ]);
+
+            return;
+        }
+
+        if ($vipItems->isEmpty()) {
+            return;
+        }
+
+        $orphans = DigiflazzStatus::query()
+            ->where('order_id', $order->id)
+            ->whereNull('order_item_id')
+            ->whereNotNull('trxid')
+            ->where(function ($q) {
+                $q->whereRaw("LOWER(status) IN ('success', 'sukses')")
+                    ->orWhere('rc', '00');
+            })
+            ->orderBy('id')
+            ->get();
+
+        foreach ($orphans as $orphan) {
+            $target = null;
+            if ($vipItems->count() === 1) {
+                $target = $vipItems->first();
+            } else {
+                $target = $vipItems->first(function ($item) use ($orphan) {
+                    $code = trim((string) ($item->diamondPack->vip_reseller_code ?? ''));
+
+                    return ((int) $orphan->diamond_pack_id === (int) $item->diamond_pack_id)
+                        || ($code !== '' && $orphan->buyer_sku_code === $code);
+                }) ?? $vipItems->first(function ($item) use ($order) {
+                    $need = max(1, (int) $item->quantity);
+                    $have = $item->deliveredTopupsCount();
+
+                    return $have < $need;
+                });
+            }
+
+            if (! $target) {
+                continue;
+            }
+
+            $orphan->forceFill([
+                'order_item_id' => $target->id,
+                'diamond_pack_id' => $target->diamond_pack_id,
+                'buyer_sku_code' => $target->diamondPack->vip_reseller_code ?: $orphan->buyer_sku_code,
+            ])->save();
+        }
     }
 }

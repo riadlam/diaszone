@@ -110,6 +110,44 @@ class VipResellerSendingAndWheelTest extends TestCase
         $this->assertTrue($order->fresh(['orderItems.diamondPack', 'diamondPack'])->allPackTopupsDelivered());
     }
 
+    public function test_orphan_vip_success_without_order_item_counts_and_repairs(): void
+    {
+        $this->makeEvent();
+        $user = User::factory()->create(['status' => 'active']);
+        $pack = $this->makeVipPack();
+        $order = $this->makePaidVipOrder($user, $pack);
+        $item = $order->orderItems->first();
+
+        DigiflazzStatus::create([
+            'order_id' => $order->id,
+            'order_item_id' => null,
+            'diamond_pack_id' => null,
+            'trxid' => 'VP6AD1ORPHAN1',
+            'buyer_sku_code' => null,
+            'customer_no' => '123456789',
+            'status' => 'success',
+            'additional_data' => ['provider' => 'vipreseller'],
+        ]);
+        DigiflazzStatus::create([
+            'order_id' => $order->id,
+            'order_item_id' => $item->id,
+            'diamond_pack_id' => $pack->id,
+            'trxid' => null,
+            'buyer_sku_code' => 'mlbbvip86',
+            'status' => 'error',
+            'additional_data' => ['provider' => 'vipreseller'],
+        ]);
+
+        $this->assertSame(1, $item->fresh(['diamondPack'])->deliveredTopupsCount());
+
+        $this->artisan('vipreseller:repair-sending')->assertSuccessful();
+
+        $this->assertSame('completed', $order->fresh()->status);
+        $this->assertNotNull(
+            DigiflazzStatus::query()->where('trxid', 'VP6AD1ORPHAN1')->value('order_item_id')
+        );
+    }
+
     public function test_ml_pack_fulfillment_maps_sukses_to_success(): void
     {
         $method = new ReflectionMethod(MlPackFulfillment::class, 'placeVip');
