@@ -33,7 +33,7 @@ class CouponForm
         return $schema
             ->components([
                 Section::make('Coupon details')
-                    ->description('Percentage (including 100% free), fixed DZD, site-wide or game/package scoped — same rules as checkout and Telegram.')
+                    ->description('Percentage (max 99% — free 100% coupons are disabled), fixed DZD, site-wide or game/package scoped.')
                     ->columns(2)
                     ->schema([
                         TextInput::make('code')
@@ -66,8 +66,8 @@ class CouponForm
                             ->numeric()
                             ->required()
                             ->minValue(0)
-                            ->maxValue(fn (Get $get): ?float => $get('discount_type') === 'percentage' ? 100 : null)
-                            ->helperText('Use 100% for a free order coupon (coupon_free checkout path).')
+                            ->maxValue(fn (Get $get): ?float => $get('discount_type') === 'percentage' ? 99 : null)
+                            ->helperText('Percentage coupons are capped at 99%. Free (100%) coupons are disabled.')
                             ->prefix(fn (Get $get): string => $get('discount_type') === 'fixed' ? 'DZD' : '%'),
 
                         Select::make('applies_to')

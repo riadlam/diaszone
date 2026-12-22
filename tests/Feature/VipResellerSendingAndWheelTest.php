@@ -12,9 +12,11 @@ use App\Models\WheelEvent;
 use App\Models\WheelReward;
 use App\Models\WheelSpinLedger;
 use App\Services\MlPackFulfillment;
+use App\Services\TelegramService;
 use App\Services\VipResellerFulfillmentService;
 use App\Services\WheelQualificationService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Http;
 use ReflectionMethod;
 use Tests\TestCase;
 
@@ -167,6 +169,13 @@ class VipResellerSendingAndWheelTest extends TestCase
     public function test_vip_success_credits_wheel_spin_and_completes_order(): void
     {
         $this->makeEvent();
+        Http::fake([
+            '*/profile' => Http::response([
+                'result' => true,
+                'data' => ['balance' => 987654],
+                'message' => 'Success',
+            ], 200),
+        ]);
         $user = User::factory()->create(['status' => 'active']);
         $pack = $this->makeVipPack();
         $order = $this->makePaidVipOrder($user, $pack);
@@ -193,6 +202,7 @@ class VipResellerSendingAndWheelTest extends TestCase
         $order->refresh();
         $this->assertSame('completed', $order->status);
         $this->assertSame('success', $status->fresh()->status);
+        $this->assertEquals('987654', (string) ($status->fresh()->additional_data['balance'] ?? ''));
 
         $this->assertTrue(
             WheelSpinLedger::query()
@@ -267,5 +277,257 @@ class VipResellerSendingAndWheelTest extends TestCase
         ]);
 
         $this->assertFalse(app(WheelQualificationService::class)->creditFromVipResellerStatus($status));
+    }
+
+    public function test_telegram_order_message_shows_vip_reseller_balance(): void
+    {
+        $user = User::factory()->create(['status' => 'active']);
+        $pack = $this->makeVipPack();
+        $order = $this->makePaidVipOrder($user, $pack);
+        $item = $order->orderItems->first();
+
+        VipResellerStatus::create([
+            'order_id' => $order->id,
+            'order_item_id' => $item->id,
+            'diamond_pack_id' => $pack->id,
+            'trxid' => 'VP6AD1WALLET1',
+            'status' => 'success',
+            'additional_data' => [
+                'provider' => 'vipreseller',
+                'balance' => 1234500,
+            ],
+        ]);
+
+        $message = TelegramService::formatOrderMessage(
+            $order->fresh(['orderItems.diamondPack', 'diamondPack', 'user'])
+        );
+
+        $this->assertStringContainsString('VIP Reseller Balance', $message);
+        $this->assertStringContainsString(number_format(1234500, 0), $message);
+    }
+
+    public function test_vip_qty_three_places_three_distinct_trxids(): void
+    {
+        Http::fake([
+            '*/profile' => Http::response([
+                'result' => true,
+                'data' => ['balance' => 1000],
+                'message' => 'Success',
+            ], 200),
+        ]);
+
+        $responses = [
+            ['result' => true, 'data' => ['trxid' => 'VPQTY1', 'status' => 'success', 'note' => 'ok', 'price' => 100], 'message' => 'OK'],
+            ['result' => true, 'data' => ['trxid' => 'VPQTY2', 'status' => 'success', 'note' => 'ok', 'price' => 100], 'message' => 'OK'],
+            ['result' => true, 'data' => ['trxid' => 'VPQTY3', 'status' => 'success', 'note' => 'ok', 'price' => 100], 'message' => 'OK'],
+        ];
+        $call = 0;
+        $this->mock(\App\Services\VipResellerService::class, function ($mock) use (&$call, $responses) {
+            $mock->shouldReceive('placeGameOrder')
+                ->times(3)
+                ->andReturnUsing(function () use (&$call, $responses) {
+                    return $responses[$call++];
+                });
+            $mock->shouldReceive('getProfile')->andReturn([
+                'result' => true,
+                'data' => ['balance' => 1000],
+                'message' => 'Success',
+            ]);
+        });
+
+        $user = User::factory()->create(['status' => 'active']);
+        $pack = $this->makeVipPack();
+        $order = $this->makePaidVipOrder($user, $pack, 3);
+        $item = $order->orderItems->first();
+        $fulfillment = app(MlPackFulfillment::class);
+
+        for ($i = 0; $i < 3; $i++) {
+            $refId = 'order-'.$order->id.'-item-'.$item->id.'-'.$i;
+            $result = $fulfillment->place($pack, $order, $item->id, $refId);
+            $this->assertTrue($result['result'] ?? false, 'place #'.($i + 1).' should succeed');
+        }
+
+        $trxids = VipResellerStatus::query()
+            ->where('order_item_id', $item->id)
+            ->whereNotNull('trxid')
+            ->pluck('trxid')
+            ->unique()
+            ->values();
+
+        $this->assertCount(3, $trxids);
+        $this->assertTrue($order->fresh(['orderItems.diamondPack', 'diamondPack'])->allPackTopupsDelivered());
+    }
+
+    public function test_vip_check_order_status_completes_ready_without_replace(): void
+    {
+        Http::fake();
+        $user = User::factory()->create(['status' => 'active']);
+        $pack = $this->makeVipPack();
+        $order = $this->makePaidVipOrder($user, $pack);
+        $item = $order->orderItems->first();
+
+        VipResellerStatus::create([
+            'order_id' => $order->id,
+            'order_item_id' => $item->id,
+            'diamond_pack_id' => $pack->id,
+            'trxid' => 'VPCOMPLETE1',
+            'status' => 'success',
+            'additional_data' => ['provider' => 'vipreseller'],
+        ]);
+
+        $this->artisan('vipreseller:check-order-status')->assertSuccessful();
+
+        $this->assertSame('completed', $order->fresh()->status);
+        $this->assertSame(1, VipResellerStatus::query()->where('order_id', $order->id)->whereNotNull('trxid')->count());
+    }
+
+    public function test_vip_place_refuses_unpaid_pending_order(): void
+    {
+        $this->mock(\App\Services\VipResellerService::class, function ($mock) {
+            $mock->shouldNotReceive('placeGameOrder');
+        });
+
+        $user = User::factory()->create(['status' => 'active']);
+        $pack = $this->makeVipPack();
+        $order = $this->makePaidVipOrder($user, $pack);
+        $order->update([
+            'status' => 'pending',
+            'payment_method' => null,
+            'flexy_id' => null,
+            'sofizpay_cib_transaction_id' => null,
+            'nowpayments_payment_id' => null,
+            'wallet_deducted' => false,
+        ]);
+        $item = $order->orderItems->first();
+
+        $result = app(MlPackFulfillment::class)->place($pack, $order->fresh(), $item->id);
+
+        $this->assertFalse($result['result'] ?? true);
+        $this->assertSame(0, VipResellerStatus::query()->where('order_id', $order->id)->count());
+    }
+
+    public function test_vip_place_refuses_duplicate_when_qty_already_covered(): void
+    {
+        $this->mock(\App\Services\VipResellerService::class, function ($mock) {
+            $mock->shouldNotReceive('placeGameOrder');
+        });
+
+        $user = User::factory()->create(['status' => 'active']);
+        $pack = $this->makeVipPack();
+        $order = $this->makePaidVipOrder($user, $pack, 1);
+        $item = $order->orderItems->first();
+
+        VipResellerStatus::create([
+            'order_id' => $order->id,
+            'order_item_id' => $item->id,
+            'diamond_pack_id' => $pack->id,
+            'ref_id' => \App\Services\ProviderPlaceGuard::slotRefId($order->id, $item->id, 0),
+            'trxid' => 'VPALREADY1',
+            'status' => 'success',
+            'additional_data' => ['provider' => 'vipreseller'],
+        ]);
+
+        $result = app(MlPackFulfillment::class)->place($pack, $order->fresh(), $item->id);
+
+        // Reuse / refuse — must not create a second provider row.
+        $this->assertSame(
+            1,
+            VipResellerStatus::query()->where('order_item_id', $item->id)->whereNotNull('trxid')->count()
+        );
+        $this->assertTrue(($result['result'] ?? false) || str_contains((string) ($result['message'] ?? ''), 'already'));
+    }
+
+    public function test_second_place_does_not_call_vip_again(): void
+    {
+        $this->mock(\App\Services\VipResellerService::class, function ($mock) {
+            $mock->shouldReceive('placeGameOrder')->once()->andReturn([
+                'result' => true,
+                'data' => ['trxid' => 'VPONCE1', 'status' => 'waiting', 'note' => 'ok', 'price' => 100],
+                'message' => 'OK',
+            ]);
+            $mock->shouldReceive('getProfile')->andReturn([
+                'result' => true,
+                'data' => ['balance' => 1000],
+                'message' => 'Success',
+            ]);
+        });
+
+        $user = User::factory()->create(['status' => 'active']);
+        $pack = $this->makeVipPack();
+        $order = $this->makePaidVipOrder($user, $pack, 1);
+        $item = $order->orderItems->first();
+        $fulfillment = app(MlPackFulfillment::class);
+
+        $first = $fulfillment->place($pack, $order->fresh(), $item->id);
+        $second = $fulfillment->place($pack, $order->fresh(), $item->id);
+
+        $this->assertTrue($first['result'] ?? false);
+        $this->assertTrue($second['result'] ?? false);
+        $this->assertSame(1, VipResellerStatus::query()->where('order_item_id', $item->id)->whereNotNull('trxid')->count());
+        $this->assertSame('VPONCE1', VipResellerStatus::query()->where('order_item_id', $item->id)->value('trxid'));
+    }
+
+    public function test_uncertain_vip_response_blocks_a_second_send(): void
+    {
+        $this->mock(\App\Services\VipResellerService::class, function ($mock) {
+            $mock->shouldReceive('placeGameOrder')->once()->andReturn([
+                'result' => false,
+                'uncertain' => true,
+                'data' => null,
+                'message' => 'Error placing order: cURL error 28: Operation timed out',
+            ]);
+        });
+
+        $user = User::factory()->create(['status' => 'active']);
+        $pack = $this->makeVipPack();
+        $order = $this->makePaidVipOrder($user, $pack, 1);
+        $item = $order->orderItems->first();
+        $fulfillment = app(MlPackFulfillment::class);
+
+        $first = $fulfillment->place($pack, $order->fresh(), $item->id);
+        $second = $fulfillment->place($pack, $order->fresh(), $item->id);
+
+        $this->assertFalse($first['result'] ?? true);
+        $this->assertSame(1, VipResellerStatus::query()->where('order_item_id', $item->id)->count());
+        $this->assertNull(VipResellerStatus::query()->where('order_item_id', $item->id)->value('trxid'));
+        $this->assertSame('reserved', VipResellerStatus::query()->where('order_item_id', $item->id)->value('status'));
+        $this->assertTrue($second['result'] ?? false);
+    }
+
+    public function test_pending_confirmation_with_vip_trxid_waits_instead_of_failing(): void
+    {
+        $this->mock(\App\Services\VipResellerService::class, function ($mock) {
+            $mock->shouldReceive('checkOrderStatus')->once()->andReturn([
+                'result' => true,
+                'data' => [
+                    'trxid' => 'VPWAIT919',
+                    'status' => 'waiting',
+                    'note' => 'Pesanan akan diproses secepatnya',
+                ],
+                'message' => 'OK',
+            ]);
+        });
+
+        $user = User::factory()->create(['status' => 'active']);
+        $pack = $this->makeVipPack();
+        $order = $this->makePaidVipOrder($user, $pack, 1);
+        $order->update(['status' => 'pending_confirmation']);
+        $item = $order->orderItems->first();
+
+        VipResellerStatus::create([
+            'order_id' => $order->id,
+            'order_item_id' => $item->id,
+            'diamond_pack_id' => $pack->id,
+            'trxid' => 'VPWAIT919',
+            'status' => 'waiting',
+            'message' => 'Pesanan akan diproses secepatnya',
+            'additional_data' => ['provider' => 'vipreseller'],
+        ]);
+
+        $this->artisan('vipreseller:check-order-status')->assertSuccessful();
+
+        $this->assertSame('sending', $order->fresh()->status);
+        $this->assertSame('waiting', VipResellerStatus::query()->where('trxid', 'VPWAIT919')->value('status'));
+        $this->assertSame(1, VipResellerStatus::query()->where('order_id', $order->id)->whereNotNull('trxid')->count());
     }
 }

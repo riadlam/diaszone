@@ -31,14 +31,23 @@ class DigiflazzStatus extends Model
     }
 
     /**
-     * In-flight or successful Digiflazz attempts that should block a duplicate place.
-     * Failed/Gagal rows and empty "waiting" placeholders must not count.
+     * In-flight or successful Digiflazz / VIP attempts that should block a duplicate place.
+     * Failed/Gagal rows and empty "waiting" placeholders (no trxid) must not count.
+     * VIP Reseller uses waiting/processing + trxid while Digiflazz uses pending/sukses.
      */
     public function scopeSubmittedOrPending($query)
     {
         return $query->where(function ($inner) {
-            $inner->whereRaw("LOWER(COALESCE(digiflazz_statuses.status, '')) IN ('sukses', 'success', 'pending')")
-                ->orWhereIn('digiflazz_statuses.rc', ['00', '03', '99']);
+            $inner->whereRaw("LOWER(COALESCE(digiflazz_statuses.status, '')) IN ('sukses', 'success', 'pending', 'reserved')")
+                ->orWhereIn('digiflazz_statuses.rc', ['00', '03', '99'])
+                ->orWhere(function ($vip) {
+                    // VIP in-flight (has provider trxid) OR local slot reservation (ref_id claimed).
+                    $vip->whereRaw("LOWER(COALESCE(digiflazz_statuses.status, '')) IN ('waiting', 'processing')")
+                        ->where(function ($alive) {
+                            $alive->whereNotNull('digiflazz_statuses.trxid')
+                                ->orWhereNotNull('digiflazz_statuses.ref_id');
+                        });
+                });
         });
     }
 

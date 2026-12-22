@@ -63,7 +63,8 @@ class DigiflazzWebhookOrderUpdateTest extends TestCase
         Http::assertSent(function ($request) use ($messageId) {
             if (!str_contains($request->url(), '/editMessageText')) return false;
             $text = $request['text'] ?? '';
-            return strpos((string)$text, 'Provider Balance') !== false && strpos((string)$text, number_format(555000, 0)) !== false;
+            return (str_contains((string) $text, 'Provider Balance') || str_contains((string) $text, 'Digiflazz Balance'))
+                && str_contains((string) $text, number_format(555000, 0));
         });
 
         // Also ensure we saved a digiflazz_statuses record containing the balance

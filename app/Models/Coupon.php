@@ -5,10 +5,14 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Validation\ValidationException;
 
 class Coupon extends Model
 {
     use HasFactory;
+
+    /** Hard cap — 100% free coupons are banned (Telegram abuse risk). */
+    public const MAX_PERCENTAGE_DISCOUNT = 99;
 
     protected $fillable = [
         'code',
@@ -37,6 +41,20 @@ class Coupon extends Model
         'expires_at' => 'datetime',
         'is_active' => 'boolean',
     ];
+
+    protected static function booted(): void
+    {
+        static::saving(function (Coupon $coupon) {
+            if ($coupon->discount_type === 'percentage'
+                && (float) $coupon->discount_value >= 100
+            ) {
+                throw ValidationException::withMessages([
+                    'discount_value' => '100% (free) coupons are not allowed. Maximum is '
+                        .self::MAX_PERCENTAGE_DISCOUNT.'%.',
+                ]);
+            }
+        });
+    }
 
     /**
      * Usages relationship

@@ -13,7 +13,7 @@ class RepairVipSendingOrders extends Command
 {
     protected $signature = 'vipreseller:repair-sending {--dry-run : Report only, do not update}';
 
-    protected $description = 'Complete paid VIP Reseller orders stuck on sending and credit missing wheel spins';
+    protected $description = 'Complete paid VIP Reseller orders stuck on sending and credit missing wheel spins. NEVER re-places / re-sends provider top-ups.';
 
     public function handle(
         VipResellerFulfillmentService $fulfillment,
@@ -54,6 +54,34 @@ class RepairVipSendingOrders extends Command
             $ready = $fulfillment->allVipItemsDelivered($order)
                 || $order->allPackTopupsDelivered();
 
+            // Always credit spins for existing VIP successes (even if qty incomplete).
+            $statuses = DigiflazzStatus::query()
+                ->where('order_id', $order->id)
+                ->where(function ($q) {
+                    $q->whereRaw("LOWER(status) IN ('success', 'sukses')")
+                        ->orWhere('rc', '00');
+                })
+                ->get();
+
+            foreach ($statuses as $status) {
+                if ($dryRun) {
+                    continue;
+                }
+                try {
+                    // VIP rows share digiflazz_statuses; only use VIP credit path
+                    // so we do not double-credit under a digiflazz source_key.
+                    if ($wheel->creditFromVipResellerStatus($status)) {
+                        $spins++;
+                    }
+                } catch (\Throwable $e) {
+                    Log::warning('VIP repair: spin credit failed', [
+                        'order_id' => $order->id,
+                        'status_id' => $status->id,
+                        'error' => $e->getMessage(),
+                    ]);
+                }
+            }
+
             if (! $ready) {
                 $skipped++;
                 $this->line("  skip #{$order->id} — deliveries incomplete");
@@ -74,36 +102,40 @@ class RepairVipSendingOrders extends Command
                         'error' => $e->getMessage(),
                     ]);
                 }
+
+                // Refresh VIP wallet on a success row so Telegram can show balance.
+                $successStatus = $statuses->first(fn ($s) => ! empty($s->trxid));
+                if ($successStatus) {
+                    try {
+                        $vipModel = \App\Models\VipResellerStatus::query()->find($successStatus->id);
+                        if ($vipModel) {
+                            $fulfillment->attachWalletBalance($vipModel);
+                        }
+                    } catch (\Throwable $e) {
+                        Log::warning('VIP repair: wallet balance failed', [
+                            'order_id' => $order->id,
+                            'error' => $e->getMessage(),
+                        ]);
+                    }
+                }
+
+                if ($order->tlg_message_id) {
+                    try {
+                        $order->load(['orderItems.diamondPack', 'orderItems.vipResellerPack', 'diamondPack', 'user']);
+                        $updatedMessage = \App\Services\TelegramService::formatOrderMessage($order);
+                        $updatedMessage = str_replace('🆕 <b>New Order Created</b>', '✅ <b>Order Confirmed & Completed</b>', $updatedMessage);
+                        \App\Services\TelegramService::editMessageText($order->tlg_message_id, $updatedMessage);
+                    } catch (\Throwable $e) {
+                        Log::warning('VIP repair: telegram update failed', [
+                            'order_id' => $order->id,
+                            'error' => $e->getMessage(),
+                        ]);
+                    }
+                }
             }
 
             $completed++;
             $this->info("  complete #{$order->id}");
-
-            $statuses = DigiflazzStatus::query()
-                ->where('order_id', $order->id)
-                ->where(function ($q) {
-                    $q->whereRaw("LOWER(status) IN ('success', 'sukses')")
-                        ->orWhere('rc', '00');
-                })
-                ->get();
-
-            foreach ($statuses as $status) {
-                if ($dryRun) {
-                    continue;
-                }
-                try {
-                    if ($wheel->creditFromVipResellerStatus($status)
-                        || $wheel->creditFromDigiflazzStatus($status)) {
-                        $spins++;
-                    }
-                } catch (\Throwable $e) {
-                    Log::warning('VIP repair: spin credit failed', [
-                        'order_id' => $order->id,
-                        'status_id' => $status->id,
-                        'error' => $e->getMessage(),
-                    ]);
-                }
-            }
         }
 
         $this->info("Done. completed={$completed} spins_credited={$spins} skipped={$skipped}");

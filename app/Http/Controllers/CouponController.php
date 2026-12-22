@@ -198,25 +198,19 @@ class CouponController extends Controller
             ], 400);
         }
 
-        // Verify coupon is 100% discount
-        Log::info('Free order: Checking if coupon is 100% discount', [
-            'discount_type' => $coupon->discount_type,
-            'discount_value' => $coupon->discount_value,
-            'is_full_discount' => $coupon->isFullDiscount(),
+        // 100% free coupons are permanently disabled (Telegram abuse / wallet drain).
+        Log::warning('Free order: blocked — 100% coupons are disabled', [
+            'coupon_id' => $coupon->id,
+            'coupon_code' => $coupon->code,
+            'user_id' => $user->id,
+            'order_id' => $order->id,
         ]);
-        
-        if (!$coupon->isFullDiscount()) {
-            Log::warning('Free order: Coupon is not 100% discount', [
-                'coupon_id' => $coupon->id,
-                'discount_type' => $coupon->discount_type,
-                'discount_value' => $coupon->discount_value,
-            ]);
-            return response()->json([
-                'success' => false,
-                'message' => __('coupons.not_free_coupon'),
-                'error_code' => 'NOT_FREE'
-            ], 400);
-        }
+
+        return response()->json([
+            'success' => false,
+            'message' => 'Free (100%) coupons are disabled. Please use a normal discount coupon or pay at checkout.',
+            'error_code' => 'FREE_COUPONS_DISABLED',
+        ], 403);
 
         // Verify order belongs to user (use == for type-flexible comparison)
         if ((int) $order->user_id !== (int) $user->id) {
@@ -271,6 +265,15 @@ class CouponController extends Controller
         // Start transaction
         DB::beginTransaction();
         try {
+            // Lock order to prevent concurrent free top-ups (double provider charge).
+            $order = \App\Models\Order::query()->where('id', $order->id)->lockForUpdate()->first();
+            if (! $order || $order->status !== 'pending') {
+                throw new \Exception('Order is not pending');
+            }
+            if (\App\Services\ProviderPlaceGuard::submittedCount($order, null) > 0) {
+                throw new \Exception('Top-up already submitted for this order');
+            }
+
             // Get the diamond pack
             $diamondPack = DiamondPack::findOrFail($order->diamond_pack_id);
             $originalPrice = $diamondPack->price;
@@ -297,8 +300,10 @@ class CouponController extends Controller
                 'discount_amount' => $discountInfo['discount_amount'],
                 'original_price' => $discountInfo['original_amount'],
                 'final_price' => $discountInfo['final_amount'],
+                'payment_method' => 'coupon_free',
                 'status' => 'sending',
             ]);
+            $order->refresh();
             
             Log::info('Free order: Order updated to sending status', ['order_id' => $order->id]);
 

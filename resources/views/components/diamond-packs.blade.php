@@ -64,6 +64,7 @@
                         $currencyName = 'Golds';
                     }
                 }
+                $packUnavailable = !empty($item4gamerUnavailable) || ! $pack->is_active;
             @endphp
             <div class="diamond-pack-item-wrapper" data-pack-region="{{ $pack->region ?? '' }}">
                   <input type="checkbox" 
@@ -82,12 +83,12 @@
                        data-pack-discount="{{ $pack->discount_percentage }}"
                        data-pack-currency="{{ $currencyName }}"
                        id="pack-checkbox-{{ $pack->id }}"
-                       @if(!empty($item4gamerUnavailable)) disabled @endif>
+                       @if($packUnavailable) disabled @endif>
                 
-                <div class="SKU_type bg-white border-2 {{ !empty($item4gamerUnavailable) ? 'border-gray-200 opacity-60 grayscale' : 'border-gray-200 hover:border-purple-500' }} rounded-lg p-4 transition-all relative" data-pack-wrapper="{{ $pack->id }}">
-                    @if(!empty($item4gamerUnavailable))
+                <div class="SKU_type bg-white border-2 {{ $packUnavailable ? 'border-gray-200 opacity-60 grayscale' : 'border-gray-200 hover:border-purple-500' }} rounded-lg p-4 transition-all relative" data-pack-wrapper="{{ $pack->id }}">
+                    @if($packUnavailable)
                         <span class="absolute top-2 left-2 z-10 rounded-md bg-gray-800/90 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white">
-                            Not Available
+                            {{ __('game.pack_unavailable') }}
                         </span>
                     @endif
                     <!-- Quantity Selector (visible when checked) -->
@@ -103,7 +104,7 @@
                         <button type="button" class="quantity-increase w-6 h-6 flex items-center justify-center rounded bg-white hover:bg-purple-100 text-purple-600 font-semibold text-sm border border-purple-200 transition-colors" data-pack-id="{{ $pack->id }}" title="Increase quantity">+</button>
                     </div>
                     
-                    <label for="pack-checkbox-{{ $pack->id }}" class="{{ !empty($item4gamerUnavailable) ? 'cursor-not-allowed' : 'cursor-pointer' }} block">
+                    <label for="pack-checkbox-{{ $pack->id }}" class="{{ $packUnavailable ? 'cursor-not-allowed' : 'cursor-pointer' }} block">
                     <div class="flex items-start gap-4">
                         <!-- Image: Show diamond pack images for Mobile Legends, game thumbnail for other games (except Free Fire) -->
                         @if(($gameType ?? 'mobilelegends') === 'mobilelegends')
@@ -827,6 +828,9 @@ document.addEventListener('DOMContentLoaded', function() {
         // Desktop: Handle checkbox changes
         const desktopCheckboxes = document.querySelectorAll('.pack-checkbox');
         desktopCheckboxes.forEach(checkbox => {
+            if (checkbox.disabled) {
+                return;
+            }
             // Load existing cart state
             const cart = window.CartManager.getCart();
             const packId = parseInt(checkbox.dataset.packId);
@@ -935,6 +939,9 @@ document.addEventListener('DOMContentLoaded', function() {
         // Mobile: Handle checkbox changes
         const mobileCheckboxes = document.querySelectorAll('.mobile-pack-checkbox');
         mobileCheckboxes.forEach(checkbox => {
+            if (checkbox.disabled) {
+                return;
+            }
             // Load existing cart state
             const cart = window.CartManager.getCart();
             const packId = parseInt(checkbox.dataset.packId);

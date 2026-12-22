@@ -750,7 +750,8 @@ class HomeController extends Controller
     {
         // Reusable game top-up page
         // For genshin_impact, load all variants (e.g., genshin_impact, genshin_impact_genesis_crystals)
-        $packQuery = DiamondPack::where('is_active', true);
+        // Inactive packs (stock 0 / no seller) stay visible but cannot be purchased.
+        $packQuery = DiamondPack::query();
         if ($gameType === 'genshin_impact') {
             $packQuery->where(function($query) {
                 $query->where('game_type', 'genshin_impact')
@@ -762,7 +763,8 @@ class HomeController extends Controller
         } else {
             $packQuery->where('game_type', $gameType);
         }
-        $packs = $packQuery->orderBy('sort_order')
+        $packs = $packQuery->orderByDesc('is_active')
+            ->orderBy('sort_order')
             ->orderBy('price')
             ->get();
 

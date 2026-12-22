@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Models\User;
 use App\Models\WheelEvent;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 
@@ -76,6 +77,10 @@ class TelegramService
             
             if ($response->successful() && isset($responseData['ok']) && $responseData['ok'] === true) {
                 $messageId = $responseData['result']['message_id'] ?? null;
+                if ($messageId) {
+                    self::sendCopies($url, $payload, (int) $messageId);
+                }
+
                 return $messageId ? (int) $messageId : null;
             } else {
                 Log::error('Telegram: Failed to send message', [
@@ -129,6 +134,9 @@ class TelegramService
             ];
             
             $response = Http::timeout(10)->post($url, $payload);
+            foreach (self::extraChatIds((string) $chatId) as $extraChatId) {
+                self::postQuietly($url, ['chat_id' => $extraChatId] + $payload);
+            }
             
             $responseData = $response->json();
             
@@ -223,6 +231,9 @@ class TelegramService
             }
             
             $response = Http::timeout(10)->post($url, $payload);
+            foreach (Cache::get(self::copiesKey($messageId), []) as $copyChatId => $copyMessageId) {
+                self::postQuietly($url, ['chat_id' => (string) $copyChatId, 'message_id' => $copyMessageId] + $payload);
+            }
             if (! $response->successful()) {
                 Log::warning('Telegram: editMessageText rejected', [
                     'message_id' => $messageId,
@@ -271,6 +282,9 @@ class TelegramService
             }
             
             $response = Http::timeout(10)->post($url, $payload);
+            foreach (self::extraChatIds((string) $chatId) as $extraChatId) {
+                self::postQuietly($url, ['chat_id' => $extraChatId] + $payload);
+            }
             
             return $response->successful();
         } catch (\Exception $e) {
@@ -315,6 +329,11 @@ class TelegramService
             }
 
             $response = $request->post($url, $fields);
+            foreach (self::extraChatIds((string) $chatId) as $extraChatId) {
+                Http::timeout(20)
+                    ->attach('photo', $contents, $filename)
+                    ->post($url, ['chat_id' => $extraChatId] + $fields);
+            }
 
             return $response->successful();
         } catch (\Exception $e) {
@@ -323,6 +342,77 @@ class TelegramService
             ]);
 
             return false;
+        }
+    }
+
+    /**
+     * Configured extra chats, without the chat that already got the message.
+     *
+     * @return array<int, string>
+     */
+    public static function extraChatIds(?string $except = null): array
+    {
+        $ids = preg_split('/[\s,]+/', (string) config('telegram.extra_chat_ids'), -1, PREG_SPLIT_NO_EMPTY);
+
+        return array_values(array_diff(array_unique($ids), [(string) ($except ?? config('telegram.chat_id'))]));
+    }
+
+    /**
+     * Each chat numbers its own messages, so a button tapped on a copy must be
+     * mapped back to the main chat's message id. Null means the copy is unknown.
+     */
+    public static function primaryMessageId(string $chatId, int $messageId): ?int
+    {
+        if (! in_array($chatId, self::extraChatIds(), true)) {
+            return $messageId;
+        }
+
+        $primary = Cache::get("tg-copy:{$chatId}:{$messageId}");
+
+        return $primary ? (int) $primary : null;
+    }
+
+    private static function sendCopies(string $url, array $payload, int $primaryMessageId): void
+    {
+        $copies = [];
+        foreach (self::extraChatIds((string) $payload['chat_id']) as $chatId) {
+            $copyId = self::postQuietly($url, ['chat_id' => $chatId] + $payload);
+            if ($copyId) {
+                $copies[$chatId] = $copyId;
+                Cache::put("tg-copy:{$chatId}:{$copyId}", $primaryMessageId, now()->addDays(180));
+            }
+        }
+
+        if ($copies !== []) {
+            Cache::put(self::copiesKey($primaryMessageId), $copies, now()->addDays(180));
+        }
+    }
+
+    private static function copiesKey(int $primaryMessageId): string
+    {
+        return "tg-copies:{$primaryMessageId}";
+    }
+
+    /** A problem with an extra chat must never break the main one. */
+    private static function postQuietly(string $url, array $payload): ?int
+    {
+        try {
+            $response = Http::timeout(10)->post($url, $payload);
+            if (! $response->successful()) {
+                Log::warning('Telegram: extra chat request rejected', [
+                    'chat_id' => $payload['chat_id'],
+                    'status' => $response->status(),
+                    'body' => $response->json(),
+                ]);
+
+                return null;
+            }
+
+            return (int) $response->json('result.message_id') ?: null;
+        } catch (\Exception $e) {
+            Log::warning('Telegram: extra chat request failed', ['chat_id' => $payload['chat_id']]);
+
+            return null;
         }
     }
 
@@ -339,8 +429,77 @@ class TelegramService
         ];
     }
     
+    /**
+     * Buttons shown while a Flexy order still needs a manual confirm.
+     *
+     * @return array<int, array<int, array<string, string>>>
+     */
+    public static function confirmOrderKeyboard(): array
+    {
+        return [
+            [
+                ['text' => '✅ Confirm Order', 'callback_data' => 'confirm_order'],
+                ['text' => '❌ Cancel Order', 'callback_data' => 'cancel_order'],
+            ],
+            [
+                ['text' => '📄 View Receipt', 'callback_data' => 'view_receipt'],
+            ],
+        ];
+    }
+
+    /**
+     * Short, readable provider error for Telegram. Raw SQL stays in the database only.
+     */
+    public static function humanProviderError(?string $message): string
+    {
+        $message = trim((string) $message);
+        if ($message === '') {
+            return 'No provider message';
+        }
+
+        $lower = strtolower($message);
+        if (str_contains($lower, 'lock wait timeout')) {
+            return 'Database lock timeout while reserving the VIP slot. VIP Reseller was not charged. Tap Confirm again.';
+        }
+        if (str_contains($lower, 'curl error 28') || str_contains($lower, 'operation timed out')) {
+            return 'VIP Reseller did not answer in time. This is not a final failure — waiting for their status update.';
+        }
+        if (str_contains($lower, 'sqlstate') || str_contains($lower, 'general error')) {
+            return 'Database error while saving this attempt. VIP Reseller was not charged.';
+        }
+
+        $message = trim((string) preg_replace('/\s+/', ' ', $message));
+        if (strlen($message) > 280) {
+            $message = substr($message, 0, 277).'...';
+        }
+
+        return $message;
+    }
+
+    public static function orderAwaitingVip($order): bool
+    {
+        if (! method_exists($order, 'vipResellerStatuses')) {
+            return false;
+        }
+
+        $rows = $order->relationLoaded('vipResellerStatuses')
+            ? $order->vipResellerStatuses
+            : $order->vipResellerStatuses()->get();
+
+        return $rows->contains(function ($row) {
+            $status = strtolower(trim((string) ($row->status ?? '')));
+
+            return in_array($status, ['waiting', 'processing', 'pending', 'reserved'], true)
+                && ((string) ($row->trxid ?? '') !== '' || (string) ($row->ref_id ?? '') !== '');
+        });
+    }
+
     public static function orderTelegramHeader($order): string
     {
+        if (self::orderAwaitingVip($order)) {
+            return '⏳ <b>Waiting for VIP Reseller</b>';
+        }
+
         return match ((string) ($order->status ?? '')) {
             'completed' => '✅ <b>Order Completed</b>',
             'failed' => '❌ <b>Order Failed</b>',
@@ -406,6 +565,7 @@ class TelegramService
             $userName = $order->user ? $escape($order->user->name) : 'Guest';
             $userEmail = $order->user ? $escape($order->user->email) : 'N/A';
             $message .= "👤 <b>Customer:</b> {$userName} ({$userEmail})\n";
+            $message = self::appendProviderLog($order, $message);
 
             return $message;
         }
@@ -626,30 +786,46 @@ class TelegramService
             }
         }
         
-        // Add provider balance if available: prefer VipResellerStatus, fall back to DigiflazzStatus
+        // Provider wallet: VIP Reseller /profile balance, or Digiflazz buyer_last_saldo / cek-saldo
         $balance = null;
-        $latestVipStatus = $order->vipResellerStatuses()->latest()->first();
-        if ($latestVipStatus) {
-            if (isset($latestVipStatus->additional_data['balance'])) {
-                $balance = $latestVipStatus->additional_data['balance'];
-            } elseif (!empty($latestVipStatus->balance)) {
-                $balance = $latestVipStatus->balance;
+        $balanceLabel = 'Provider Balance';
+        $vipWithBalance = $order->vipResellerStatuses()
+            ->latest()
+            ->get()
+            ->first(function ($row) {
+                $ad = $row->additional_data ?? [];
+
+                return isset($ad['balance']) || ! empty($row->balance);
+            });
+        if ($vipWithBalance) {
+            $ad = $vipWithBalance->additional_data ?? [];
+            $balance = $ad['balance'] ?? $vipWithBalance->balance;
+            $provider = strtolower((string) ($ad['provider'] ?? ''));
+            if ($provider === 'vipreseller' || (is_string($vipWithBalance->trxid) && str_starts_with(strtoupper((string) $vipWithBalance->trxid), 'VP'))) {
+                $balanceLabel = 'VIP Reseller Balance';
+            } elseif ($provider === 'digiflazz') {
+                $balanceLabel = 'Digiflazz Balance';
             }
         }
 
-        if ($balance === null) {
-            // Try DigiflazzStatus for buyer_last_saldo
-            if (method_exists($order, 'digiflazzStatuses')) {
-                $latestDig = $order->digiflazzStatuses()->latest()->first();
-                if ($latestDig) {
-                    $additional = $latestDig->additional_data ?? [];
-                    $balance = $additional['buyer_last_saldo'] ?? $additional['buyer_last_saldo'] ?? ($latestDig->buyer_last_saldo ?? null);
-                }
+        if ($balance === null && method_exists($order, 'digiflazzStatuses')) {
+            $latestDig = $order->digiflazzStatuses()->latest()->get()->first(function ($row) {
+                $additional = $row->additional_data ?? [];
+
+                return isset($additional['buyer_last_saldo'])
+                    || isset($additional['balance'])
+                    || ! empty($row->buyer_last_saldo ?? null);
+            });
+            if ($latestDig) {
+                $additional = $latestDig->additional_data ?? [];
+                $balance = $additional['buyer_last_saldo']
+                    ?? ($additional['balance'] ?? ($latestDig->buyer_last_saldo ?? null));
+                $balanceLabel = 'Digiflazz Balance';
             }
         }
 
-        if ($balance !== null) {
-            $message .= "\n💳 <b>Provider Balance:</b> " . number_format($balance, 0) . " IDR";
+        if ($balance !== null && $balance !== '') {
+            $message .= "\n💳 <b>{$balanceLabel}:</b> " . number_format((float) $balance, 0) . " IDR";
         }
         
         // Add Item4Gamer order IDs if present
@@ -674,10 +850,54 @@ class TelegramService
             $message .= "\n" . $profitSection;
         }
         
+        $message = self::appendProviderLog($order, $message);
+
         // Format date in Algeria timezone (Africa/Algiers - UTC+1)
         $createdAt = $order->created_at->setTimezone('Africa/Algiers');
         $message .= "\n⏰ <b>Created:</b> " . $createdAt->format('Y-m-d H:i:s') . " (Algeria Time)";
         
+        return $message;
+    }
+
+    /**
+     * Latest provider attempts, so a failed confirm shows the real reason on Telegram.
+     */
+    public static function appendProviderLog($order, string $message): string
+    {
+        if (! method_exists($order, 'vipResellerStatuses')) {
+            return $message;
+        }
+
+        $rows = $order->relationLoaded('vipResellerStatuses')
+            ? $order->vipResellerStatuses
+            : $order->vipResellerStatuses()->latest('id')->limit(5)->get();
+
+        $rows = $rows->sortByDesc('id')->take(5)->values();
+        if ($rows->isEmpty()) {
+            return $message;
+        }
+
+        $message .= "\n\n🧾 <b>Provider log:</b>\n";
+        foreach ($rows as $row) {
+            $when = $row->created_at
+                ? $row->created_at->timezone('Africa/Algiers')->format('H:i:s')
+                : '';
+            $status = strtoupper((string) ($row->status ?: 'UNKNOWN'));
+            $sku = trim((string) ($row->buyer_sku_code ?? ''));
+            $trx = trim((string) ($row->trxid ?? ''));
+            $rc = trim((string) ($row->rc ?? ''));
+            $meta = trim($sku.($rc !== '' ? " rc {$rc}" : '').($trx !== '' ? " trx {$trx}" : ''));
+            $text = htmlspecialchars(
+                self::humanProviderError($row->message ?: ($row->note ?? '')),
+                ENT_QUOTES | ENT_SUBSTITUTE,
+                'UTF-8'
+            );
+            $message .= '• '.htmlspecialchars($when, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8')
+                ." <b>{$status}</b>"
+                .($meta !== '' ? ' '.htmlspecialchars($meta, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') : '')
+                ."\n  {$text}\n";
+        }
+
         return $message;
     }
 

@@ -55,6 +55,7 @@ return [
     'select_topup_amount' => 'Sélectionner le montant de recharge',
     'choose_pack' => 'Choisissez votre pack :game',
     'no_packs_available' => 'Aucun pack disponible',
+    'pack_unavailable' => 'Indisponible',
     'diamond_packs' => 'Packs de diamants',
     
     // Pack Types

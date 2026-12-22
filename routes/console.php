@@ -29,11 +29,18 @@ Schedule::command('digiflazz:check-order-status')
     ->withoutOverlapping(10)
     ->appendOutputTo(storage_path('logs/digiflazz-order-status.log'));
 
-// VIP Reseller digital delivery can take ~10+ minutes; poll as webhook backup.
+// VIP Reseller: poll waiting deliveries + complete ready sending orders.
+// Does not re-place / re-send provider top-ups.
 Schedule::command('vipreseller:check-order-status')
     ->everyTwoMinutes()
     ->withoutOverlapping(8)
     ->appendOutputTo(storage_path('logs/vipreseller-order-status.log'));
+
+// Extra completion/orphan-relink/spin safety net (no provider re-place).
+Schedule::command('vipreseller:repair-sending')
+    ->everyFiveMinutes()
+    ->withoutOverlapping(10)
+    ->appendOutputTo(storage_path('logs/vipreseller-repair.log'));
 
 // Safety net for the lucky wheel: credit any qualifying top-up whose delivery
 // was written outside Eloquent or while the wheel credit failed.

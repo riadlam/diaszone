@@ -336,6 +336,10 @@ class WheelQualificationService
             return true;
         }
 
+        if (is_string($status->trxid) && str_starts_with(strtoupper($status->trxid), 'VP')) {
+            return true;
+        }
+
         if ($status->diamond_pack_id) {
             $pack = $status->diamondPack ?? \App\Models\DiamondPack::query()->find($status->diamond_pack_id);
             if ($pack?->usesVipReseller()) {

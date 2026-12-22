@@ -64,6 +64,7 @@ return [
     'select_topup_amount' => 'Select Top-Up Amount',
     'choose_pack' => 'Choose your :game pack',
     'no_packs_available' => 'No packs available',
+    'pack_unavailable' => 'Unavailable',
     'diamond_packs' => 'Diamond Packs',
     
     // Pack Types

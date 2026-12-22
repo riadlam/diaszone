@@ -48,6 +48,18 @@ return [
         'base_url' => env('VIP_RESELLER_BASE_URL', 'https://vip-reseller.co.id/api'),
     ],
 
+    // Resell Codes (https://resell.codes) — wholesale game top-ups paid from a USDT balance.
+    'resell_codes' => [
+        'api_key' => env('RESELL_CODES_API_KEY'),
+        'base_url' => env('RESELL_CODES_BASE_URL', 'https://resell.codes/api/v1'),
+        'ml_category' => env('RESELL_CODES_ML_CATEGORY', 'mobile_legends_global'),
+    ],
+
+    // Which provider delivers Mobile Legends diamonds: 'vipreseller' or 'resellcodes'.
+    // A pack only goes through the active provider when it has that provider's code;
+    // packs without one keep falling back to Digiflazz.
+    'ml_topup_provider' => env('ML_TOPUP_PROVIDER', 'vipreseller'),
+
     'nowpayments' => [
         'api_key' => env('NOWPAYMENTS_API_KEY'),
         'endpoint' => env('NOWPAYMENTS_ENDPOINT', 'https://api.nowpayments.io/v1/'),

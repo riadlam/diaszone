@@ -80,9 +80,10 @@
                         $currencyName = 'Golds';
                     }
                 }
+                $packUnavailable = !empty($item4gamerUnavailable) || ! $pack->is_active;
             @endphp
                 @php $packQuantity = $pack->special_quantity ?? 1; @endphp
-                <div class="mobile-pack-item-wrapper relative {{ !empty($item4gamerUnavailable) ? 'opacity-60' : '' }}" data-pack-region="{{ $pack->region ?? '' }}">
+                <div class="mobile-pack-item-wrapper relative {{ $packUnavailable ? 'opacity-60' : '' }}" data-pack-region="{{ $pack->region ?? '' }}">
                     <input type="checkbox" 
                            class="hidden mobile-pack-checkbox" 
                            id="mobile-pack-checkbox-{{ $pack->id }}"
@@ -97,11 +98,11 @@
                     data-pack-membership-name="{{ $pack->membership_name }}"
                     data-pack-discount="{{ $pack->discount_percentage }}"
                     data-pack-currency="{{ $currencyName }}"
-                    @if(!empty($item4gamerUnavailable)) disabled @endif>
+                    @if($packUnavailable) disabled @endif>
                     
-                    @if(!empty($item4gamerUnavailable))
+                    @if($packUnavailable)
                         <span class="absolute top-3 left-3 z-20 rounded-md bg-gray-800/90 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white">
-                            Not Available
+                            {{ __('game.pack_unavailable') }}
                         </span>
                     @endif
                     <!-- Quantity Selector (visible when checked) -->
@@ -119,7 +120,7 @@
                     </div>
                     
                     <label for="mobile-pack-checkbox-{{ $pack->id }}" 
-                           class="mobile-pack-item w-full bg-white border border-gray-200 rounded-2xl p-4 transition-all text-left shadow-sm {{ !empty($item4gamerUnavailable) ? 'cursor-not-allowed grayscale' : 'active:scale-[0.98] hover:shadow-md hover:border-purple-300 active:bg-purple-50/30 cursor-pointer' }} block"
+                           class="mobile-pack-item w-full bg-white border border-gray-200 rounded-2xl p-4 transition-all text-left shadow-sm {{ $packUnavailable ? 'cursor-not-allowed grayscale' : 'active:scale-[0.98] hover:shadow-md hover:border-purple-300 active:bg-purple-50/30 cursor-pointer' }} block"
                            data-pack-wrapper="{{ $pack->id }}"
                            onclick="event.stopPropagation();">
                 <div class="flex items-center gap-4">

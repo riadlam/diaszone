@@ -295,7 +295,10 @@ class VipResellerService
                 'data_zone' => $dataZone,
             ]);
 
-            $response = Http::asForm()->post($this->baseUrl.'/game-feature', $formData);
+            $response = Http::asForm()
+                ->connectTimeout(8)
+                ->timeout(45)
+                ->post($this->baseUrl.'/game-feature', $formData);
             $data = $response->json();
 
             Log::info('VIP game order response', [
@@ -325,6 +328,7 @@ class VipResellerService
 
             return [
                 'result' => false,
+                'uncertain' => true,
                 'data' => null,
                 'message' => 'Error placing order: '.$e->getMessage(),
             ];
@@ -766,12 +770,14 @@ class VipResellerService
             ];
         } catch (\Throwable $e) {
             Log::error('Provider service order error: '.$e->getMessage(), [
+                'uncertain' => true,
                 'code' => $code,
                 'trace' => $e->getTraceAsString(),
             ]);
 
             return [
                 'result' => false,
+                'uncertain' => true,
                 'data' => null,
                 'message' => 'Error placing order: '.$e->getMessage(),
             ];

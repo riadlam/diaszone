@@ -3,7 +3,6 @@
 namespace App\Services;
 
 use Illuminate\Support\Facades\Http;
-use Illuminate\Support\Str;
 
 class DigiflazzService
 {
@@ -24,19 +23,27 @@ class DigiflazzService
      * @param \App\Models\Order $order
      * @return array
      */
-    public function placeOrder($pack, $order): array
+    public function placeOrder($pack, $order, ?int $orderItemId = null): array
     {
-        // For multi-item orders, use placeOrderWithRefId instead
-        // This method is kept for backward compatibility
-        $refId = 'order-' . $order->id . '-' . Str::random(8);
-        return $this->placeOrderWithRefId($pack, $order, $refId);
+        // Deterministic slot ref — never random (retries must not create a new Digiflazz charge).
+        $slot = ProviderPlaceGuard::nextFreeSlot($order, $orderItemId);
+        if ($slot === null) {
+            return [
+                'result' => false,
+                'message' => 'All units already submitted to Digiflazz',
+                'provider' => 'digiflazz',
+            ];
+        }
+        $refId = ProviderPlaceGuard::slotRefId((int) $order->id, $orderItemId, $slot);
+
+        return $this->placeOrderWithRefId($pack, $order, $refId, $orderItemId);
     }
 
     /**
      * Place a top-up order via Digiflazz with custom ref_id (for multi-item orders)
      * @param \App\Models\DiamondPack $pack
      * @param \App\Models\Order $order
-     * @param string $refId Custom ref_id (format: "order-{order_id}-item-{order_item_id}-{random}")
+     * @param string $refId Custom ref_id — prefer order-{id}-item-{item}-slot-{n}
      * @param int|null $orderItemId Optional order_item_id to store in DigiflazzStatus
      * @return array
      */
@@ -49,6 +56,57 @@ class DigiflazzService
         if (empty($pack->code)) {
             return ['result' => false, 'message' => 'Missing Digiflazz buyer SKU code on pack'];
         }
+
+        // Force deterministic slot refs when callers still pass random strings.
+        if (! str_contains($refId, '-slot-')) {
+            $slot = ProviderPlaceGuard::nextFreeSlot($order, $orderItemId);
+            if ($slot === null) {
+                return [
+                    'result' => false,
+                    'message' => 'All units already submitted to Digiflazz',
+                    'provider' => 'digiflazz',
+                    'ref_id' => $refId,
+                ];
+            }
+            $refId = ProviderPlaceGuard::slotRefId((int) $order->id, $orderItemId, $slot);
+        }
+
+        $guard = ProviderPlaceGuard::beforePlace($order, $orderItemId, $refId);
+        if (! ($guard['ok'] ?? false)) {
+            if (! empty($guard['existing'])) {
+                $existing = $guard['existing'];
+                \Log::info('Digiflazz place skipped — slot already submitted (no duplicate charge)', [
+                    'order_id' => $order->id ?? null,
+                    'ref_id' => $refId,
+                    'existing_status' => $existing->status,
+                    'existing_trxid' => $existing->trxid,
+                ]);
+
+                return [
+                    'result' => true,
+                    'data' => [
+                        'trxid' => $existing->trxid,
+                        'status' => $existing->status,
+                        'rc' => $existing->rc,
+                        'ref_id' => $existing->ref_id,
+                        'customer_no' => $existing->customer_no,
+                        'buyer_sku_code' => $existing->buyer_sku_code,
+                    ],
+                    'message' => 'Already submitted — no duplicate Digiflazz charge',
+                    'ref_id' => $existing->ref_id,
+                    'provider' => 'digiflazz',
+                ];
+            }
+
+            return [
+                'result' => false,
+                'message' => $guard['message'] ?? 'Digiflazz place blocked',
+                'ref_id' => $refId,
+                'provider' => 'digiflazz',
+            ];
+        }
+
+        $refId = $guard['ref_id'] ?? $refId;
 
         $resolved = $this->resolveCustomerNo($pack, $order);
         if (! empty($resolved['error'])) {

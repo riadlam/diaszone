@@ -2937,7 +2937,12 @@ class CheckoutController extends Controller
 
                             // Submit remaining top-ups for this item
                     for ($i = 0; $i < $remaining; $i++) {
-                                $refId = 'order-'.$orderLocked->id.'-item-'.$orderItem->id.'-'.Str::random(8);
+                                // Deterministic slot ref — retries must not create a new provider charge.
+                                $slot = \App\Services\ProviderPlaceGuard::submittedCount($orderLocked, $orderItem->id);
+                                if ($slot >= (int) $orderItem->quantity) {
+                                    break;
+                                }
+                                $refId = \App\Services\ProviderPlaceGuard::slotRefId((int) $orderLocked->id, $orderItem->id, $slot);
                                 
                                 $pack = $orderItem->diamondPack;
                                 $lastResult = ($pack && $pack->usesVipReseller())
@@ -2985,12 +2990,19 @@ class CheckoutController extends Controller
                         $fulfillment = app(\App\Services\MlPackFulfillment::class);
                         foreach ($vipItems as $orderItem) {
                             $qty = max(1, (int) ($orderItem->quantity ?? 1));
-                            for ($i = 0; $i < $qty; $i++) {
+                            $pack = $orderItem->diamondPack;
+                            $service = trim((string) ($pack->vip_reseller_code ?? ''));
+                            $placed = $fulfillment->countVipUnitsPlaced($order, $orderItem->id ?? null, $service);
+                            $remaining = max(0, $qty - $placed);
+                            for ($i = 0; $i < $remaining; $i++) {
                                 $lastResult = $fulfillment->place(
-                                    $orderItem->diamondPack,
+                                    $pack,
                                     $order,
                                     $orderItem->id ?? null
                                 );
+                                if ($i < $remaining - 1) {
+                                    usleep(100000);
+                                }
                             }
                         }
                         $result = $lastResult;
@@ -3289,7 +3301,12 @@ class CheckoutController extends Controller
 
                             // Submit remaining top-ups for this item
                     for ($i = 0; $i < $remaining; $i++) {
-                                $refId = 'order-'.$orderLocked->id.'-item-'.$orderItem->id.'-'.Str::random(8);
+                                // Deterministic slot ref — retries must not create a new provider charge.
+                                $slot = \App\Services\ProviderPlaceGuard::submittedCount($orderLocked, $orderItem->id);
+                                if ($slot >= (int) $orderItem->quantity) {
+                                    break;
+                                }
+                                $refId = \App\Services\ProviderPlaceGuard::slotRefId((int) $orderLocked->id, $orderItem->id, $slot);
                                 
                                 $lastResult = app(\App\Services\DigiflazzService::class)->placeOrderWithRefId(
                                     $orderItem->diamondPack,
@@ -3395,7 +3412,12 @@ class CheckoutController extends Controller
 
                         // Submit remaining top-ups for this item
                         for ($i = 0; $i < $remaining; $i++) {
-                            $refId = 'order-'.$orderLocked->id.'-item-'.$orderItem->id.'-'.Str::random(8);
+                            // Deterministic slot ref — retries must not create a new provider charge.
+                            $slot = \App\Services\ProviderPlaceGuard::submittedCount($orderLocked, $orderItem->id);
+                            if ($slot >= (int) $orderItem->quantity) {
+                                break;
+                            }
+                            $refId = \App\Services\ProviderPlaceGuard::slotRefId((int) $orderLocked->id, $orderItem->id, $slot);
                             
                             $lastResult = app(\App\Services\DigiflazzService::class)->placeOrderWithRefId(
                                 $orderItem->diamondPack,
@@ -3518,7 +3540,12 @@ class CheckoutController extends Controller
 
                         // Submit remaining top-ups for this item
                         for ($i = 0; $i < $remaining; $i++) {
-                            $refId = 'order-'.$orderLocked->id.'-item-'.$orderItem->id.'-'.Str::random(8);
+                            // Deterministic slot ref — retries must not create a new provider charge.
+                            $slot = \App\Services\ProviderPlaceGuard::submittedCount($orderLocked, $orderItem->id);
+                            if ($slot >= (int) $orderItem->quantity) {
+                                break;
+                            }
+                            $refId = \App\Services\ProviderPlaceGuard::slotRefId((int) $orderLocked->id, $orderItem->id, $slot);
                             
                             $lastResult = app(\App\Services\DigiflazzService::class)->placeOrderWithRefId(
                                 $orderItem->diamondPack,
@@ -3651,7 +3678,12 @@ class CheckoutController extends Controller
 
                         // Submit remaining top-ups for this item
                         for ($i = 0; $i < $remaining; $i++) {
-                            $refId = 'order-'.$orderLocked->id.'-item-'.$orderItem->id.'-'.Str::random(8);
+                            // Deterministic slot ref — retries must not create a new provider charge.
+                            $slot = \App\Services\ProviderPlaceGuard::submittedCount($orderLocked, $orderItem->id);
+                            if ($slot >= (int) $orderItem->quantity) {
+                                break;
+                            }
+                            $refId = \App\Services\ProviderPlaceGuard::slotRefId((int) $orderLocked->id, $orderItem->id, $slot);
                             
                             $lastResult = app(\App\Services\DigiflazzService::class)->placeOrderWithRefId(
                                 $orderItem->diamondPack,
@@ -3783,7 +3815,12 @@ class CheckoutController extends Controller
                         $remaining = max(0, $orderItem->quantity - $submitted);
 
                         for ($i = 0; $i < $remaining; $i++) {
-                            $refId = 'order-'.$orderLocked->id.'-item-'.$orderItem->id.'-'.Str::random(8);
+                            // Deterministic slot ref — retries must not create a new provider charge.
+                            $slot = \App\Services\ProviderPlaceGuard::submittedCount($orderLocked, $orderItem->id);
+                            if ($slot >= (int) $orderItem->quantity) {
+                                break;
+                            }
+                            $refId = \App\Services\ProviderPlaceGuard::slotRefId((int) $orderLocked->id, $orderItem->id, $slot);
                             $lastResult = app(\App\Services\DigiflazzService::class)->placeOrderWithRefId(
                                 $orderItem->diamondPack,
                                 $orderLocked,
@@ -3833,9 +3870,9 @@ class CheckoutController extends Controller
             $apiStatus = $apiData['status'] ?? 'error';
 
             // Map API status to our enum (note: when using Digiflazz, final status must come from Digiflazz webhook)
-            $status = match (strtolower($apiStatus)) {
+            $status = match (strtolower((string) $apiStatus)) {
                 'waiting', 'processing' => 'waiting',
-                'success', 'completed', 'paid' => 'success',
+                'success', 'completed', 'paid', 'sukses' => 'success',
                 default => 'error',
             };
 
@@ -3843,7 +3880,16 @@ class CheckoutController extends Controller
                 $status = 'error';
             }
 
-            $usingDigiflazz = (bool) (config('services.digiflazz.username') || env('DIGIFLAZZ_USERNAME'));
+            // Digiflazz creds present must not force VIP ML packs into the Digiflazz-webhook path.
+            $order->loadMissing('orderItems.diamondPack', 'diamondPack');
+            $orderNeedsDigiflazz = app(\App\Services\MlPackFulfillment::class)->orderNeedsDigiflazz($order);
+            $providerIsVip = (($result['provider'] ?? null) === 'vipreseller')
+                || (! $orderNeedsDigiflazz && (
+                    $order->orderItems->contains(fn ($i) => $i->diamondPack?->usesVipReseller())
+                    || ($order->diamondPack?->usesVipReseller() ?? false)
+                ));
+            $usingDigiflazz = ! $providerIsVip
+                && (bool) (config('services.digiflazz.username') || env('DIGIFLAZZ_USERNAME'));
 
             // Prepare additional data
             $additionalData = [
@@ -5292,7 +5338,12 @@ class CheckoutController extends Controller
                         $remaining = max(0, $orderItem->quantity - $submitted);
                         
                         for ($i = 0; $i < $remaining; $i++) {
-                            $refId = 'order-'.$orderLocked->id.'-item-'.$orderItem->id.'-'.Str::random(8);
+                            // Deterministic slot ref — retries must not create a new provider charge.
+                            $slot = \App\Services\ProviderPlaceGuard::submittedCount($orderLocked, $orderItem->id);
+                            if ($slot >= (int) $orderItem->quantity) {
+                                break;
+                            }
+                            $refId = \App\Services\ProviderPlaceGuard::slotRefId((int) $orderLocked->id, $orderItem->id, $slot);
                             
                             $pack = $orderItem->diamondPack;
                             $lastResult = ($pack && $pack->usesVipReseller())

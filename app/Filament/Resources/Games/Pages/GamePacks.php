@@ -4,9 +4,12 @@ namespace App\Filament\Resources\Games\Pages;
 
 use App\Filament\Resources\Games\GameResource;
 use App\Models\DiamondPack;
+use App\Services\ResellCodesService;
 use App\Support\GameProvider;
 use Filament\Actions\Action;
+use Filament\Forms\Components\Select;
 use Filament\Forms\Components\TextInput;
+use Filament\Notifications\Notification;
 use Filament\Resources\Pages\Page;
 use Filament\Tables\Columns\IconColumn;
 use Filament\Tables\Columns\TextColumn;
@@ -101,6 +104,14 @@ class GamePacks extends Page implements HasTable
                     ->searchable()
                     ->visible(fn (): bool => $this->gameType === 'mobilelegends')
                     ->tooltip('When set, this Mobile Legends pack is topped up through VIP Reseller'),
+
+                TextColumn::make('resellcodes_offer_id')
+                    ->label('Resell Codes')
+                    ->placeholder('Not mapped')
+                    ->copyable()
+                    ->searchable()
+                    ->visible(fn (): bool => $this->gameType === 'mobilelegends')
+                    ->tooltip('Resell Codes offer id. Used when ML_TOPUP_PROVIDER=resellcodes'),
 
                 TextColumn::make('name')
                     ->label('Pack')
@@ -233,6 +244,37 @@ class GamePacks extends Page implements HasTable
                             'vip_reseller_code' => $code === '' ? null : $code,
                         ]);
                     }),
+
+                Action::make('resellCodesOffer')
+                    ->label('Resell Codes')
+                    ->icon('heroicon-o-pencil-square')
+                    ->visible(fn (): bool => $this->gameType === 'mobilelegends')
+                    ->modalHeading('Resell Codes offer')
+                    ->modalDescription('Used when ML_TOPUP_PROVIDER=resellcodes. Leave it empty to keep Digiflazz for this pack.')
+                    ->fillForm(fn (DiamondPack $record): array => [
+                        'resellcodes_offer_id' => $record->resellcodes_offer_id,
+                    ])
+                    ->schema([
+                        Select::make('resellcodes_offer_id')
+                            ->label('Resell Codes offer')
+                            ->options(fn (): array => collect(app(ResellCodesService::class)->getOffers())
+                                ->mapWithKeys(fn (array $offer): array => [
+                                    $offer['offer_id'] => $offer['name'].' — $'.$offer['price_usd'],
+                                ])
+                                ->all())
+                            ->searchable()
+                            ->placeholder('Not mapped (Digiflazz)'),
+                    ])
+                    ->action(function (DiamondPack $record, array $data): void {
+                        if ($record->game_type !== 'mobilelegends') {
+                            return;
+                        }
+
+                        $offer = trim((string) ($data['resellcodes_offer_id'] ?? ''));
+                        $record->update([
+                            'resellcodes_offer_id' => $offer === '' ? null : $offer,
+                        ]);
+                    }),
             ]);
     }
 
@@ -242,6 +284,24 @@ class GamePacks extends Page implements HasTable
     protected function getHeaderActions(): array
     {
         return [
+            Action::make('autoMapResellCodes')
+                ->label('Auto-map to Resell Codes')
+                ->icon('heroicon-o-link')
+                ->visible(fn (): bool => $this->gameType === 'mobilelegends')
+                ->requiresConfirmation()
+                ->modalDescription('Matches every Mobile Legends pack that has no Resell Codes offer yet by its diamonds + bonus. Packs already mapped are left alone; first-top-up-bonus offers are never picked.')
+                ->action(function (): void {
+                    $result = app(ResellCodesService::class)->autoMapPacks();
+
+                    Notification::make()
+                        ->title($result['mapped'].' pack(s) mapped')
+                        ->body($result['skipped'] === []
+                            ? null
+                            : 'No match for: '.implode(', ', $result['skipped']).'. Set these by hand.')
+                        ->color($result['skipped'] === [] ? 'success' : 'warning')
+                        ->send();
+                }),
+
             Action::make('allGames')
                 ->label('All games')
                 ->icon('heroicon-o-arrow-uturn-left')

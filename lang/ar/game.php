@@ -55,6 +55,7 @@ return [
     'select_topup_amount' => 'اختر مبلغ الشحن',
     'choose_pack' => 'اختر باقة :game الخاصة بك',
     'no_packs_available' => 'لا توجد باقات متاحة',
+    'pack_unavailable' => 'غير متاح',
     'diamond_packs' => 'باقات الماس',
     
     // Pack Types

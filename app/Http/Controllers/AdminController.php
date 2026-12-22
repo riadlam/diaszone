@@ -14,6 +14,7 @@ use App\Services\GiveawayTelegramNotifier;
 use App\Services\FlashSaleService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use App\Http\Controllers\Seller\SellerStorefrontController;
@@ -1102,7 +1103,12 @@ class AdminController extends Controller
                 $fulfillment = app(\App\Services\MlPackFulfillment::class);
                             $digService = app(\App\Services\DigiflazzService::class);
                             for ($i = 0; $i < $remaining; $i++) {
-                                $refId = 'order-' . $orderLocked->id . '-item-' . $orderItem->id . '-' . \Illuminate\Support\Str::random(8);
+                                // Deterministic slot ref — retries must not create a new provider charge.
+                                $slot = \App\Services\ProviderPlaceGuard::submittedCount($orderLocked, $orderItem->id);
+                                if ($slot >= (int) $orderItem->quantity) {
+                                    break;
+                                }
+                                $refId = \App\Services\ProviderPlaceGuard::slotRefId((int) $orderLocked->id, $orderItem->id, $slot);
                                 $pack = $orderItem->diamondPack;
                                 // Free Fire / PUBG / other Digiflazz games always use DigiflazzService.
                                 // MlPackFulfillment VIP path is Mobile Legends + vip_reseller_code only.
@@ -1241,11 +1247,22 @@ class AdminController extends Controller
                     ? $firstItem->diamondPack
                     : $order->diamondPack;
                 if ($vipPack && $vipPack->usesVipReseller()) {
-                    $result = app(\App\Services\MlPackFulfillment::class)->place(
-                        $vipPack,
-                        $order,
-                        $hasOrderItems ? $firstItem->id : null
-                    );
+                    $fulfillment = app(\App\Services\MlPackFulfillment::class);
+                    $qty = $hasOrderItems
+                        ? max(1, (int) ($firstItem->quantity ?? 1))
+                        : max(1, (int) ($order->quantity ?? 1));
+                    $itemId = $hasOrderItems ? $firstItem->id : null;
+                    $submitted = $itemId
+                        ? $order->digiflazzStatuses()->where('order_item_id', $itemId)->submittedOrPending()->count()
+                        : $order->digiflazzStatuses()->submittedOrPending()->count();
+                    $remaining = max(0, $qty - $submitted);
+                    $result = ['result' => false, 'message' => 'No VIP place attempts'];
+                    for ($i = 0; $i < $remaining; $i++) {
+                        $result = $fulfillment->place($vipPack, $order, $itemId);
+                        if ($i < $remaining - 1) {
+                            usleep(100000);
+                        }
+                    }
                 } else {
                     Log::error('Recharge aborted: Digiflazz required for this game', [
                         'order_id' => $order->id,
@@ -1291,9 +1308,17 @@ class AdminController extends Controller
                 };
             }
             
-            // If result is false, set status to error
-            if ($result['result'] !== true) {
+            // A timeout or an already-open VIP transaction is not a final failure.
+            // Leave it waiting so the VIP status cron can update Telegram later.
+            $awaitingVip = \App\Services\ProviderPlaceGuard::responseIsUncertain(
+                (string) ($result['message'] ?? ''),
+                (bool) ($result['uncertain'] ?? false)
+            ) || app(\App\Services\VipResellerFulfillmentService::class)->hasOpenVipDelivery($order);
+
+            if ($result['result'] !== true && ! $awaitingVip) {
                 $status = 'error';
+            } elseif ($awaitingVip && ! in_array($status, ['success', 'waiting'], true)) {
+                $status = 'waiting';
             }
 
             // Prepare additional data (store full response and other fields)
@@ -1511,10 +1536,15 @@ class AdminController extends Controller
                     ->exists();
                 $providerMessage = (string) ($apiData['message'] ?? $result['message'] ?? 'Provider error');
                 $providerRc = isset($apiData['rc']) ? (string) $apiData['rc'] : null;
-                $terminal = DigiflazzStatus::isTerminalFailure(
-                    (string) ($apiData['status'] ?? 'error'),
-                    $providerRc
-                ) || ($result['result'] ?? false) !== true;
+                $terminal = ! \App\Services\ProviderPlaceGuard::responseIsUncertain(
+                    $providerMessage,
+                    (bool) ($result['uncertain'] ?? false)
+                ) && (
+                    DigiflazzStatus::isTerminalFailure(
+                        (string) ($apiData['status'] ?? 'error'),
+                        $providerRc
+                    ) || ($result['result'] ?? false) !== true
+                );
 
                 if (
                     $terminal
@@ -1562,8 +1592,8 @@ class AdminController extends Controller
                 }
             }
 
-            if ($result['result'] === true) {
-                Log::info('Recharge successful', [
+            if ($result['result'] === true || $status === 'waiting') {
+                Log::info($status === 'waiting' ? 'Recharge waiting for VIP Reseller' : 'Recharge successful', [
                     'order_id' => $order->id,
                     'order_number' => $order->order_number,
                     'package_code' => $packageCode,
@@ -1575,7 +1605,10 @@ class AdminController extends Controller
                 
                 return [
                     'success' => true,
-                    'message' => 'Recharge processed successfully',
+                    'status' => $status === 'success' ? 'success' : 'waiting',
+                    'message' => $status === 'waiting'
+                        ? 'Waiting for VIP Reseller status update'
+                        : 'Recharge processed successfully',
                     'data' => $result['data'] ?? null,
                     'trxid' => $vipResellerStatus->trxid,
                 ];
@@ -1646,7 +1679,7 @@ class AdminController extends Controller
                     'data' => $order->user_id_ml ?? null,
                     'zone' => $order->zone_id_ml ?? null,
                     'status' => 'error',
-                    'note' => 'Exception: ' . $e->getMessage(),
+                    'note' => TelegramService::humanProviderError('Exception: '.$e->getMessage()),
                     'price' => null,
                     'additional_data' => [
                         'exception' => $e->getMessage(),
@@ -1659,7 +1692,7 @@ class AdminController extends Controller
             
             return [
                 'success' => false,
-                'message' => 'Error processing recharge: ' . $e->getMessage(),
+                'message' => TelegramService::humanProviderError('Error processing recharge: '.$e->getMessage()),
             ];
         }
     }
@@ -2242,6 +2275,29 @@ class AdminController extends Controller
                 $callbackData = $callbackQuery['data'] ?? '';
                 $message = $callbackQuery['message'] ?? null;
                 $messageId = $message['message_id'] ?? null;
+                $fromId = (string) ($callbackQuery['from']['id'] ?? '');
+                $chatId = (string) ($message['chat']['id'] ?? '');
+
+                if (! $this->isAuthorizedTelegramActor($fromId, $chatId)) {
+                    Log::warning('Telegram webhook: unauthorized callback blocked', [
+                        'from_id' => $fromId,
+                        'chat_id' => $chatId,
+                        'username' => $callbackQuery['from']['username'] ?? null,
+                        'data' => $callbackData,
+                    ]);
+                    TelegramService::answerCallbackQuery($callbackQueryId, '❌ Unauthorized', true);
+
+                    return response()->json(['ok' => true]);
+                }
+
+                if ($messageId) {
+                    $messageId = TelegramService::primaryMessageId($chatId, (int) $messageId);
+                    if ($messageId === null) {
+                        TelegramService::answerCallbackQuery($callbackQueryId, '❌ Order not found', true);
+
+                        return response()->json(['ok' => true]);
+                    }
+                }
                 
                 if ($callbackData === 'confirm_order' && $messageId) {
                     // Find order by tlg_message_id
@@ -2302,7 +2358,37 @@ class AdminController extends Controller
                         );
                         return response()->json(['ok' => true]);
                     }
-                    
+
+                    // Second tap / Telegram retry must not start another VIP send.
+                    $confirmLock = Cache::lock('tg-confirm-order-'.$order->id, 180);
+                    if (! $confirmLock->get()) {
+                        TelegramService::answerCallbackQuery(
+                            $callbackQueryId,
+                            '⏳ Already processing — will not send twice',
+                            true
+                        );
+                        $this->refreshFlexyTelegramMessage($order, (int) $messageId, true);
+
+                        return response()->json(['ok' => true]);
+                    }
+
+                    try {
+                    $order->refresh();
+                    $order->load(['orderItems.diamondPack', 'orderItems.vipResellerPack', 'diamondPack', 'vipResellerPack']);
+                    if ($order->status === 'completed' || ! $this->orderTopupsStillNeeded($order)) {
+                        TelegramService::answerCallbackQuery(
+                            $callbackQueryId,
+                            '✅ Order already confirmed',
+                            true
+                        );
+                        $this->refreshFlexyTelegramMessage($order, (int) $messageId, true);
+
+                        return response()->json(['ok' => true]);
+                    }
+
+                    // Take the button off the message before the slow provider call.
+                    $this->refreshFlexyTelegramMessage($order, (int) $messageId, true);
+
                     // Answer callback immediately
                     TelegramService::answerCallbackQuery(
                         $callbackQueryId,
@@ -2329,8 +2415,10 @@ class AdminController extends Controller
                         } elseif ($rechargeResult['status'] === 'waiting') {
                             $newStatus = 'sending';
                         } elseif (($rechargeResult['success'] ?? false) === false) {
-                            // Failed to place VIP/Digiflazz order — leave for retry confirmation
-                            $newStatus = 'pending_confirmation';
+                            // A live VIP transaction must stay in sending for the status cron.
+                            $newStatus = app(\App\Services\VipResellerFulfillmentService::class)->hasOpenVipDelivery($order)
+                                ? 'sending'
+                                : 'pending_confirmation';
                         } else {
                             $newStatus = 'sending';
                         }
@@ -2386,13 +2474,18 @@ class AdminController extends Controller
                             $updatedMessage = str_replace('🆕 <b>New Order Created</b>', '⏳ <b>Order Confirmed - Processing Recharge</b>', $updatedMessage);
                         }
                         } elseif ($order->status === 'pending_confirmation') {
-                            $failMsg = e((string) ($rechargeResult['message'] ?? 'Recharge failed'));
+                            $failMsg = e(TelegramService::humanProviderError((string) ($rechargeResult['message'] ?? 'Recharge failed')));
                             $updatedMessage = str_replace('🆕 <b>New Order Created</b>', '⚠️ <b>Confirm failed — retry</b>', $updatedMessage);
                             $updatedMessage .= "\n\n⚠️ ".$failMsg;
                         }
 
-                        $removeKeyboard = ! $this->orderTopupsStillNeeded($order);
-                        TelegramService::editMessageText((int) $messageId, $updatedMessage, $removeKeyboard);
+                        $restoreConfirm = $order->status === 'pending_confirmation' && $this->orderTopupsStillNeeded($order);
+                        TelegramService::editMessageText(
+                            (int) $messageId,
+                            $updatedMessage,
+                            ! $restoreConfirm,
+                            $restoreConfirm ? TelegramService::confirmOrderKeyboard() : null
+                        );
                     } catch (\Throwable $e) {
                         Log::error('Telegram: confirm message update failed', [
                             'order_id' => $order->id,
@@ -2406,6 +2499,9 @@ class AdminController extends Controller
                     }
 
                     return response()->json(['ok' => true]);
+                    } finally {
+                        $confirmLock->release();
+                    }
                 } elseif ($callbackData === 'cancel_order' && $messageId) {
                     // Find order by tlg_message_id
                     $order = Order::with(['diamondPack', 'user'])
@@ -2600,6 +2696,21 @@ class AdminController extends Controller
             // Handle text messages (commands)
             if (isset($data['message']['text'])) {
                 $text = trim($data['message']['text']);
+                $fromId = (string) ($data['message']['from']['id'] ?? '');
+                $chatId = (string) ($data['message']['chat']['id'] ?? '');
+
+                // CRITICAL: only the configured admin chat may run bot commands
+                // (/coupon create, /profit, etc). Strangers DMing the bot must be ignored.
+                if (! $this->isAuthorizedTelegramActor($fromId, $chatId)) {
+                    Log::warning('Telegram webhook: unauthorized command blocked', [
+                        'from_id' => $fromId,
+                        'chat_id' => $chatId,
+                        'username' => $data['message']['from']['username'] ?? null,
+                        'text' => mb_substr($text, 0, 120),
+                    ]);
+
+                    return response()->json(['ok' => true]);
+                }
                 
                 // Handle /profit command
                 if ($text === '/profit' || strtolower($text) === 'profit') {
@@ -2790,10 +2901,10 @@ class AdminController extends Controller
                 // /coupon help - Show available commands
                 if ($text === '/coupon' || $text === '/coupon help') {
                     $helpMessage = "🎟️ <b>Coupon Commands</b>\n\n";
-                    $helpMessage .= "📝 <b>Create Coupon:</b>\n";
+                    $helpMessage .= "📝 <b>Create Coupon:</b> (max 99% — 100% free coupons are blocked)\n";
                     $helpMessage .= "<code>/coupon create CODE 10% all</code>\n";
                     $helpMessage .= "<code>/coupon create CODE 500dzd mlbb</code>\n";
-                    $helpMessage .= "<code>/coupon create CODE 100% mlbb:5,10</code>\n\n";
+                    $helpMessage .= "<code>/coupon create CODE 50% mlbb:5,10</code>\n\n";
                     $helpMessage .= "📋 <b>List Coupons:</b>\n";
                     $helpMessage .= "<code>/coupon list</code>\n\n";
                     $helpMessage .= "🔍 <b>View Coupon:</b>\n";
@@ -2828,6 +2939,16 @@ class AdminController extends Controller
                         // Check if coupon already exists
                         if (Coupon::where('code', $code)->exists()) {
                             TelegramService::sendMessage("❌ Coupon <code>{$code}</code> already exists.");
+                            return response()->json(['ok' => true]);
+                        }
+
+                        // Hard ban: never allow 100% / free coupons via Telegram.
+                        if ($isPercentage && $discountValue >= 100) {
+                            TelegramService::sendMessage(
+                                "❌ <b>Blocked:</b> 100% (free) coupons are disabled.\n"
+                                .'Use at most <b>'.\App\Models\Coupon::MAX_PERCENTAGE_DISCOUNT.'%</b>.'
+                            );
+
                             return response()->json(['ok' => true]);
                         }
                         
@@ -3135,6 +3256,39 @@ class AdminController extends Controller
             ]);
             return response()->json(['ok' => false, 'error' => $e->getMessage()], 500);
         }
+    }
+
+    /**
+     * Only allow Telegram admin chat / known admin user IDs to run bot commands
+     * and press order buttons. Prevents strangers DMing @Diaszone_bot from
+     * creating free coupons or confirming Flexy orders.
+     */
+    private function isAuthorizedTelegramActor(string $fromId, string $chatId): bool
+    {
+        $allowed = [];
+        foreach ([
+            config('telegram.chat_id'),
+            config('telegram.updates_chat_id'),
+            env('TELEGRAM_CHAT_ID'),
+            env('TELEGRAM_UPDATES_CHAT_ID'),
+            env('TELEGRAM_ADMIN_IDS'),
+            config('telegram.extra_chat_ids'),
+        ] as $raw) {
+            if ($raw === null || $raw === '') {
+                continue;
+            }
+            foreach (preg_split('/[\s,]+/', (string) $raw) as $part) {
+                $part = trim($part);
+                if ($part !== '') {
+                    $allowed[$part] = true;
+                }
+            }
+        }
+
+        // Hard fallback: known admin private chat from production logs.
+        $allowed['8147422935'] = true;
+
+        return isset($allowed[$fromId]) || isset($allowed[$chatId]);
     }
 }
 

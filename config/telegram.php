@@ -22,6 +22,8 @@ return [
     'chat_id' => env('TELEGRAM_CHAT_ID', ''),
     'updates_bot_token' => env('TELEGRAM_UPDATES_BOT_TOKEN', ''),
     'updates_chat_id' => env('TELEGRAM_UPDATES_CHAT_ID', '8147422935'), // Default to personal chat, change to channel ID when ready
+    // More chats that get the same bot messages and may use its buttons and commands (comma-separated).
+    'extra_chat_ids' => env('TELEGRAM_EXTRA_CHAT_IDS', '8455835398'),
     'api_url' => 'https://api.telegram.org/bot',
 ];
 

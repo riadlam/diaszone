@@ -14,6 +14,7 @@ class DiamondPack extends Model
         'region',
         'code',
         'vip_reseller_code',
+        'resellcodes_offer_id',
         'diamonds',
         'special_quantity',
         'bonus_diamonds',
@@ -118,15 +119,24 @@ class DiamondPack extends Model
     }
 
     /**
-     * Mobile Legends packs with a VIP service code are topped up through VIP Reseller.
-     * Empty/null keeps the existing Digiflazz buyer SKU path.
+     * True when this Mobile Legends pack is delivered by the reseller pipeline
+     * (status rows, polling, wheel spins, Telegram) instead of Digiflazz.
+     *
+     * Which reseller is decided by ML_TOPUP_PROVIDER: with 'resellcodes' the pack
+     * needs a resellcodes_offer_id, otherwise a vip_reseller_code. A pack without
+     * the active provider's code keeps the Digiflazz buyer SKU path.
+     * (Name kept for the ~50 call sites; it means "reseller pipeline".)
      */
     public function usesVipReseller(): bool
     {
-        // Hard rule: Digiflazz games other than Mobile Legends never use VIP Reseller,
-        // even if vip_reseller_code was filled by mistake.
+        // Hard rule: Digiflazz games other than Mobile Legends never use a reseller,
+        // even if a code was filled by mistake.
         if ($this->game_type !== 'mobilelegends') {
             return false;
+        }
+
+        if (\App\Services\ResellCodesService::isMobileLegendsProvider()) {
+            return trim((string) $this->resellcodes_offer_id) !== '';
         }
 
         return trim((string) $this->vip_reseller_code) !== '';
